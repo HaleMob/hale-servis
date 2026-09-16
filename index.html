@@ -1616,6 +1616,35 @@ function forceLogout() {
   showLoginScreen();
 }
 
+// Oturum kesilirse yazma işlemini sakla; tekrar giriş yapınca kendiliğinden tamamlansın.
+const WRITE_ACTIONS = ['addRecord', 'updateRecord', 'deleteRecord', 'saveSettings', 'addHistoryNote'];
+const PENDING_WRITE_KEY = 'hale_pending_write';
+
+function stashPendingWrite(action, data) {
+  if (WRITE_ACTIONS.indexOf(action) < 0) return;
+  try {
+    localStorage.setItem(PENDING_WRITE_KEY, JSON.stringify({ action: action, data: data || {} }));
+  } catch (e) { /* kota dolu olabilir, sorun değil */ }
+}
+
+// Girişten sonra çağrılır: kesintide yarım kalan kaydı tamamlar.
+async function replayPendingWrite() {
+  let p = null;
+  try {
+    const raw = localStorage.getItem(PENDING_WRITE_KEY);
+    if (raw) p = JSON.parse(raw);
+  } catch (e) { p = null; }
+  if (!p || !p.action) return;
+  try { localStorage.removeItem(PENDING_WRITE_KEY); } catch (e) {}
+  try {
+    await apiCall(p.action, p.data);
+    await DB.refresh(true);
+    toast('Kesinti sırasında kaydedilemeyen işlemin tamamlandı ✓', 'success');
+  } catch (e) {
+    toast('Bekleyen işlem tamamlanamadı: ' + e.message, 'error');
+  }
+}
+
 /**
  * Dayanıklı API çağrısı.
  * - Ağ/geçici sunucu hatalarında tekrar dener (Apps Script sık sık anlık hata döner).
@@ -1657,8 +1686,10 @@ async function apiCall(action, data, opts) {
       if (retry.code !== 'NO_AUTH') throw new Error(retry.error || 'unknown error');
     }
 
+    // Oturum gerçekten ölü. Yazma işlemiyse kaybetme — girişten sonra tamamlanacak.
+    stashPendingWrite(action, data);
     forceLogout();
-    throw new Error('Oturum süresi doldu. Lütfen tekrar giriş yapın.');
+    throw new Error('Oturum süresi doldu. Tekrar giriş yapınca işlemin otomatik tamamlanacak.');
   }
 
   if (json.code === 'NO_PERMISSION') {
@@ -2372,7 +2403,9 @@ async function boot() {
   }
   fillAllSelects();
   fillSettings();
-  clearNewForm(false);
+  // Yeniden giriş sonrası yarım doldurulmuş formu SİLME (kullanıcı emeğini kaybetmesin)
+  const _formDolu = getVal('nCustomer') || getVal('iProductName') || state.newItems.length;
+  if (!_formDolu) clearNewForm(false);
   const branchEl = document.getElementById('nBranch');
   if (branchEl && !branchEl.dataset.autoNoBound) {
     branchEl.addEventListener('change', () => refreshNewServiceNo(false));
@@ -2383,6 +2416,8 @@ async function boot() {
   renderAll();
   startAutoRefresh();
   toast('Hoş geldin · ' + (AUTH_USER.fullName || AUTH_USER.username), 'success');
+  // Kesintide yarım kalan bir kayıt varsa şimdi tamamla
+  replayPendingWrite();
   // Daha önce görülmemiş sürüm varsa biraz bekleyip modalı aç
   const _lastSeen = localStorage.getItem(CHANGELOG_SEEN_KEY) || '';
   const _latest = CHANGELOG[0]?.version || '';
