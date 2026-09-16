@@ -1590,7 +1590,10 @@ function currentUser() {
   if (AUTH_USER) return AUTH_USER.fullName || AUTH_USER.username;
   return 'Bilinmeyen';
 }
-async function apiCall(action, data) {
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// Tek bir ham istek. Ağ/HTTP/JSON hatalarında fırlatır.
+async function rawApiCall(action, data) {
   const body = { token: AUTH_TOKEN, action, data: data || {} };
   const res = await fetch(API_URL, {
     method: 'POST',
@@ -1598,34 +1601,76 @@ async function apiCall(action, data) {
     body: JSON.stringify(body)
   });
   if (!res.ok) throw new Error('HTTP ' + res.status);
-  let json;
   try {
-    json = await res.json();
+    return await res.json();
   } catch (parseErr) {
     // Sunucudan JSON yerine başka bir şey geldi (HTML hata sayfası vb.)
     throw new Error('Sunucu yanıtı okunamadı. Lütfen tekrar deneyin.');
   }
-  if (!json.ok) {
-    // Token geçersizse login ekranını göster
-    if (json.code === 'NO_AUTH') {
-      AUTH_TOKEN = '';
-      AUTH_USER = null;
-      localStorage.removeItem('hale_auth_token');
-      showLoginScreen();
-      throw new Error('Oturum süresi doldu. Lütfen tekrar giriş yapın.');
-    }
-    if (json.code === 'NO_PERMISSION') {
-      toast('Bu işlem için yetkiniz yok.', 'error');
-    }
-    throw new Error(json.error || 'unknown error');
+}
+
+function forceLogout() {
+  AUTH_TOKEN = '';
+  AUTH_USER = null;
+  localStorage.removeItem('hale_auth_token');
+  showLoginScreen();
+}
+
+/**
+ * Dayanıklı API çağrısı.
+ * - Ağ/geçici sunucu hatalarında tekrar dener (Apps Script sık sık anlık hata döner).
+ * - NO_AUTH gelirse oturumu HEMEN silmez: 'me' ile gerçekten ölü mü diye doğrular.
+ * - opts.background = true ise (otomatik yenileme) asla çıkış yaptırmaz.
+ */
+async function apiCall(action, data, opts) {
+  opts = opts || {};
+  let json = null, netErr = null;
+
+  for (let attempt = 0; attempt <= 2; attempt++) {
+    try { json = await rawApiCall(action, data); netErr = null; break; }
+    catch (e) { netErr = e; if (attempt < 2) await sleep(600 * (attempt + 1)); }
   }
-  return json;
+  if (netErr) throw netErr;
+
+  if (json.ok) return json;
+
+  if (json.code === 'NO_AUTH') {
+    // Arka plan yenilemesi asla kullanıcıyı giriş ekranına atmasın
+    if (opts.background) throw new Error('Oturum doğrulanamadı (arka plan).');
+
+    // Gerçekten süresi mi doldu, yoksa sunucu anlık mı takıldı? Doğrula.
+    await sleep(1000);
+    let sessionAlive = false;
+    try {
+      const check = await rawApiCall('me', {});
+      sessionAlive = !!check.ok;
+    } catch (e) {
+      // Ağ hatası: oturumu suçlamayalım, kullanıcıyı atmayalım
+      throw new Error('Sunucuya ulaşılamadı. Lütfen tekrar deneyin.');
+    }
+
+    if (sessionAlive) {
+      // Geçici bir aksaklıktı — isteği bir kez daha dene
+      const retry = await rawApiCall(action, data);
+      if (retry.ok) return retry;
+      if (retry.code === 'NO_PERMISSION') toast('Bu işlem için yetkiniz yok.', 'error');
+      if (retry.code !== 'NO_AUTH') throw new Error(retry.error || 'unknown error');
+    }
+
+    forceLogout();
+    throw new Error('Oturum süresi doldu. Lütfen tekrar giriş yapın.');
+  }
+
+  if (json.code === 'NO_PERMISSION') {
+    toast('Bu işlem için yetkiniz yok.', 'error');
+  }
+  throw new Error(json.error || 'unknown error');
 }
 
 const DB = {
   // Sunucudan tüm veriyi getirip state'i tazeler
-  async load() {
-    const json = await apiCall('load');
+  async load(opts) {
+    const json = await apiCall('load', null, opts);
     const data = json.data || {};
     // settings doğrulama
     data.settings = {
@@ -1642,7 +1687,8 @@ const DB = {
   // Sessizce yeniden çek + UI tazele (polling için)
   async refresh(silent) {
     try {
-      const data = await this.load();
+      // Sessiz (otomatik) yenileme arka plandır: hata olsa bile çıkış yaptırmaz
+      const data = await this.load(silent ? { background: true } : null);
       state.records = data.records;
       state.settings = data.settings;
       if (typeof renderAll === 'function') renderAll();
@@ -2348,16 +2394,20 @@ async function boot() {
   }
 }
 
-// Otomatik yenileme: 15 sn'de bir sunucudan tazeleyelim
+// Otomatik yenileme: 60 sn'de bir sunucudan tazeleyelim.
+// (Eskiden 15 sn idi; çok kullanıcıda Apps Script'i boğup oturum hatalarına yol açıyordu.)
+// Anlık tazeleme için sağ üstteki "↻ Tazele" butonu var.
 let _autoRefreshTimer = null;
 function startAutoRefresh() {
   if (_autoRefreshTimer) clearInterval(_autoRefreshTimer);
   _autoRefreshTimer = setInterval(() => {
+    // Sekme arka plandaysa sunucuyu meşgul etme
+    if (document.hidden) return;
     // Düzenleme/not modalı açıkken yenileme yapma (kullanıcı yazdığını kaybetmesin)
     if (document.getElementById('editModal').classList.contains('open')) return;
     if (document.getElementById('historyNoteModal').classList.contains('open')) return;
     DB.refresh(true);
-  }, 15000);
+  }, 60000);
 }
 
 function renderAll() {
